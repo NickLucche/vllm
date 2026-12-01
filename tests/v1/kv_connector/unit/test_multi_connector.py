@@ -1223,20 +1223,29 @@ def test_checkpoint_restore_refreshes_each_connector_engine_id(mc):
 
 
 def test_connectors_cannot_set_engine_id():
-    """Connectors share the engine's id."""
-    vllm_config = create_vllm_config(
+    """Connectors share the engine's id, in every view of their configs."""
+    extra_config = {
+        "connectors": [
+            {"kv_connector": "NixlConnector", "kv_role": "kv_both", "engine_id": "a"}
+        ]
+    }
+    kv_transfer_config = KVTransferConfig(
         kv_connector="MultiConnector",
-        kv_connector_extra_config={
-            "connectors": [
-                {
-                    "kv_connector": "NixlConnector",
-                    "kv_role": "kv_both",
-                    "engine_id": "a",
-                }
-            ]
-        },
+        kv_role="kv_both",
+        kv_connector_extra_config=extra_config,
     )
+    for check in (
+        MultiConnector.all_children_support_hma,
+        MultiConnector.kv_cache_access,
+        MultiConnector.supports_sleep_mode,
+    ):
+        with pytest.raises(ValueError, match="cannot set engine_id"):
+            check(kv_transfer_config)
+    # Config validation already looks at the children.
     with pytest.raises(ValueError, match="cannot set engine_id"):
+        vllm_config = create_vllm_config(
+            kv_connector="MultiConnector", kv_connector_extra_config=extra_config
+        )
         MultiConnector._get_connector_classes_and_configs(vllm_config)
 
 

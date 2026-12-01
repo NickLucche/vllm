@@ -162,21 +162,30 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
                 return True
         return False
 
+    @staticmethod
+    def _child_kv_transfer_configs(
+        kv_transfer_config: "KVTransferConfig",
+    ) -> list[KVTransferConfig]:
+        """The children's configs, which share the engine's id."""
+        children = []
+        for conn_config in kv_transfer_config.kv_connector_extra_config.get(
+            "connectors", []
+        ):
+            # Children share the engine's id, so a restore updates them together.
+            if "engine_id" in conn_config:
+                raise ValueError("MultiConnector connectors cannot set engine_id")
+            children.append(
+                KVTransferConfig(**conn_config, engine_id=kv_transfer_config.engine_id)
+            )
+        return children
+
     @classmethod
     def all_children_support_hma(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Return True only if every configured child connector supports HMA."""
-        connectors_config = kv_transfer_config.kv_connector_extra_config.get(
-            "connectors", []
+        children = cls._child_kv_transfer_configs(kv_transfer_config)
+        return bool(children) and all(
+            KVConnectorFactory.supports_hma_config(c) for c in children
         )
-        if not connectors_config:
-            return False
-        for conn_config in connectors_config:
-            child_config = KVTransferConfig(
-                **{"engine_id": kv_transfer_config.engine_id, **conn_config}
-            )
-            if not KVConnectorFactory.supports_hma_config(child_config):
-                return False
-        return True
 
     def __init__(
         self,
@@ -236,29 +245,16 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:
-        connectors_config = kv_transfer_config.kv_connector_extra_config.get(
-            "connectors", []
+        children = cls._child_kv_transfer_configs(kv_transfer_config)
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(c).supports_lookahead_block_hashes(c)
+            for c in children
         )
-        if not connectors_config:
-            return False
-        for conn_config in connectors_config:
-            child_config = KVTransferConfig(
-                **{"engine_id": kv_transfer_config.engine_id, **conn_config}
-            )
-            connector_cls = KVConnectorFactory.get_connector_class(child_config)
-            if not connector_cls.supports_lookahead_block_hashes(child_config):
-                return False
-        return True
 
     @classmethod
     def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
         access = KVCacheAccess.IN_PROCESS
-        for conn_config in kv_transfer_config.kv_connector_extra_config.get(
-            "connectors", []
-        ):
-            child_config = KVTransferConfig(
-                **{"engine_id": kv_transfer_config.engine_id, **conn_config}
-            )
+        for child_config in cls._child_kv_transfer_configs(kv_transfer_config):
             access |= KVConnectorFactory.kv_cache_access(child_config)
         return access
 
@@ -268,10 +264,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
-        children = [
-            KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
-            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
-        ]
+        children = cls._child_kv_transfer_configs(kv_transfer_config)
         return bool(children) and all(
             KVConnectorFactory.get_connector_class(c).supports_sleep_mode(c)
             for c in children
@@ -279,10 +272,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
     @classmethod
     def only_restores_canonical_kv(cls, kv_transfer_config: "KVTransferConfig") -> bool:
-        children = [
-            KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
-            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
-        ]
+        children = cls._child_kv_transfer_configs(kv_transfer_config)
         return bool(children) and all(
             KVConnectorFactory.get_connector_class(c).only_restores_canonical_kv(c)
             for c in children
@@ -292,10 +282,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
     def requests_sliding_window_replay(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:
-        children = [
-            KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
-            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
-        ]
+        children = cls._child_kv_transfer_configs(kv_transfer_config)
         return bool(children) and all(
             KVConnectorFactory.get_connector_class(c).requests_sliding_window_replay(c)
             for c in children
@@ -313,19 +300,11 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         cls, vllm_config: "VllmConfig"
     ) -> list[tuple[type[KVConnectorBaseType], "VllmConfig"]]:
         assert vllm_config.kv_transfer_config is not None
-        ktcs = vllm_config.kv_transfer_config.kv_connector_extra_config.get(
-            "connectors"
-        )
-        assert ktcs is not None
+        assert "connectors" in vllm_config.kv_transfer_config.kv_connector_extra_config
         ret: list[tuple[type[KVConnectorBaseType], VllmConfig]] = []
-        for ktc in ktcs:
-            # Children share the engine's id, so a restore updates them together.
-            if "engine_id" in ktc:
-                raise ValueError("MultiConnector connectors cannot set engine_id")
+        for ktc in cls._child_kv_transfer_configs(vllm_config.kv_transfer_config):
             temp_config = copy.copy(vllm_config)
-            temp_config.kv_transfer_config = KVTransferConfig(
-                **ktc, engine_id=vllm_config.kv_transfer_config.engine_id
-            )
+            temp_config.kv_transfer_config = ktc
             ret.append(
                 (
                     KVConnectorFactory.get_connector_class(
