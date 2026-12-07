@@ -1159,10 +1159,12 @@ class Scheduler(SchedulerInterface):
                 request = request_queue.peek_request()
                 request_id = request.request_id
 
-                ready_to_schedule = self._handle_blocked_waiting_request(request)
-                if not ready_to_schedule:
-                    skip_request(request_queue)
-                    continue
+                grammar_pending = False
+                if not self._handle_blocked_waiting_request(request):
+                    grammar_pending = self._can_load_before_grammar(request)
+                    if not grammar_pending:
+                        skip_request(request_queue)
+                        continue
 
                 if request.num_stale_output_tokens and not request.drop_stale_output:
                     # Deliverable stale output still in flight: resuming now
@@ -1370,6 +1372,11 @@ class Scheduler(SchedulerInterface):
                 # rewriting its cached KV. An async load replays once the KV
                 # has arrived (_update_waiting_for_remote_kv).
                 num_replay_tokens = 0
+
+                if grammar_pending and not load_kv_async:
+                    # Compute needs the grammar; nothing to load before it.
+                    skip_request(request_queue)
+                    continue
 
                 if (
                     load_kv_async
@@ -4045,13 +4052,29 @@ class Scheduler(SchedulerInterface):
         would let `request` proceed, without promoting it."""
         if request.num_stale_output_tokens and not request.drop_stale_output:
             return False
-        if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
-            return request.request_id in self.finished_recving_kv_req_ids
-        if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
-            struct_output_req = request.structured_output_request
-            grammar = struct_output_req.grammar if struct_output_req else None
-            return grammar is not None and not isinstance(grammar, Exception)
-        return request.status != RequestStatus.WAITING_FOR_STREAMING_REQ
+        if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ or (
+            request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            and request.request_id not in self.finished_recving_kv_req_ids
+        ):
+            return False
+        if (struct_output_req := request.structured_output_request) is None:
+            return True
+        # A KV load may have started before the grammar was ready.
+        grammar = struct_output_req.grammar
+        return grammar is not None and not isinstance(grammar, Exception)
+
+    def _can_load_before_grammar(self, request: Request) -> bool:
+        """Whether a fresh request still compiling its grammar may start its
+        async KV load. It is scheduled for compute once the grammar is ready."""
+        struct_output_req = request.structured_output_request
+        return (
+            self.connector is not None
+            and request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+            and request.num_computed_tokens == 0
+            and struct_output_req is not None
+            and struct_output_req.grammar is None
+            and self.connector.may_load_async(request)
+        )
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if
@@ -4062,16 +4085,19 @@ class Scheduler(SchedulerInterface):
             if request_id not in self.finished_recving_kv_req_ids:
                 logger.debug("%s is still in WAITING_FOR_REMOTE_KVS state.", request_id)
                 return False
-            # Promote request to waiting or preempted.
+            # Promote request to waiting or preempted. The grammar is checked
+            # only now, so a compile error never frees blocks mid-transfer.
             self._update_waiting_for_remote_kv(request)
             self._reserve_parked(request)
             if request.num_preemptions:
                 request.status = RequestStatus.PREEMPTED
+            elif request.use_structured_output:
+                request.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
             else:
                 request.status = RequestStatus.WAITING
             self._refresh_queued_workload(request)
 
-        elif request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+        if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
             # Check whether grammar compilation has finished.
             struct_output_req = request.structured_output_request
             if not struct_output_req or struct_output_req.grammar is None:

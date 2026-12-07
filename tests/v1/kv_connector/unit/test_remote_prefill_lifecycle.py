@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import copy
+from concurrent.futures import Future
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from tests.v1.core.utils import uniform_spec
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.v1.kv_cache_interface import KVCacheGroup
 from vllm.v1.metrics.stats import KV_FETCH_STAGES
 from vllm.v1.outputs import (
@@ -14,7 +16,8 @@ from vllm.v1.outputs import (
     KVConnectorOutput,
     ModelRunnerOutput,
 )
-from vllm.v1.request import FinishReason, RequestStatus
+from vllm.v1.request import FinishReason, Request, RequestStatus
+from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
 
 from .utils import (
     assert_scheduler_empty,
@@ -1238,3 +1241,84 @@ def test_deferred_lookup_does_not_block_parked_load():
         scheduler_output = scheduler.schedule()
         assert req_a.status == RequestStatus.RUNNING
         assert scheduler_output.num_scheduled_tokens[req_a.request_id] > 0
+
+
+def _grammar_request(
+    block_size: int, do_remote_prefill: bool = True
+) -> tuple[Request, Future]:
+    request = create_request(
+        num_tokens=block_size * 3,
+        do_remote_prefill=do_remote_prefill,
+        block_size=block_size,
+        structured_outputs=StructuredOutputsParams(json_object=True),
+    )
+    grammar: Future = Future()
+    assert request.structured_output_request is not None
+    request.structured_output_request.grammar = grammar
+    return request, grammar
+
+
+def test_kv_load_overlaps_grammar_compile():
+    """A remote prefill loads its KV while its grammar compiles and is scheduled
+    once both are done. A request without a load keeps waiting for its grammar."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    block_size = vllm_config.cache_config.block_size
+    remote, remote_grammar = _grammar_request(block_size)
+    local, _ = _grammar_request(block_size, do_remote_prefill=False)
+    scheduler.add_request(remote)
+    scheduler.add_request(local)
+
+    # The load starts before the grammar is ready.
+    scheduler_output = scheduler.schedule()
+    assert remote.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert remote.num_computed_tokens > 0
+    assert local.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    assert local.num_computed_tokens == 0
+    assert scheduler_output.total_num_scheduled_tokens == 0
+
+    # The load finishes first: back to waiting for the grammar.
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output([], finished_recving={remote.request_id}),
+    )
+    scheduler_output = scheduler.schedule()
+    assert remote.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    assert scheduler_output.total_num_scheduled_tokens == 0
+
+    remote_grammar.set_result(Mock(spec=StructuredOutputGrammar))
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+    scheduler_output = scheduler.schedule()
+    assert remote.status == RequestStatus.RUNNING
+    assert [r.req_id for r in scheduler_output.scheduled_new_reqs] == [
+        remote.request_id
+    ]
+
+
+def test_grammar_error_waits_for_kv_load():
+    """A grammar that fails during the KV load fails the request only once the
+    load is done, so its blocks are not freed while the transfer writes them."""
+    vllm_config = create_vllm_config()
+    scheduler = create_scheduler(vllm_config)
+    request, grammar = _grammar_request(vllm_config.cache_config.block_size)
+    scheduler.add_request(request)
+
+    scheduler_output = scheduler.schedule()
+    grammar.set_exception(ValueError("invalid schema"))
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+    scheduler_output = scheduler.schedule()
+    assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert not scheduler.grammar_compile_error_reqs
+
+    scheduler.update_from_output(
+        scheduler_output,
+        create_model_runner_output([], finished_recving={request.request_id}),
+    )
+    scheduler_output = scheduler.schedule()
+    assert request.request_id in scheduler.grammar_compile_error_reqs
+
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+    assert request.status == RequestStatus.FINISHED_ERROR
+    scheduler_output = scheduler.schedule()
+    scheduler.update_from_output(scheduler_output, EMPTY_MODEL_RUNNER_OUTPUT)
+    assert_scheduler_empty(scheduler)

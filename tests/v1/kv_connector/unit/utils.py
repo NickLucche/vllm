@@ -45,6 +45,7 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.platforms import current_platform
+from vllm.sampling_params import StructuredOutputsParams
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -328,6 +329,7 @@ def create_request(
     num_remote_blocks: int = 3,
     block_size: int = 16,
     hash_fn: Callable = sha256,
+    structured_outputs: StructuredOutputsParams | None = None,
 ) -> Request:
     """Make dummy request for testing."""
     assert num_tokens >= common_prefix_len >= 0
@@ -358,7 +360,9 @@ def create_request(
         )
 
     max_tokens = 1 if do_remote_decode else max_tokens
-    sampling_params = SamplingParams(max_tokens=max_tokens)
+    sampling_params = SamplingParams(
+        max_tokens=max_tokens, structured_outputs=structured_outputs
+    )
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
 
     common_prefix = [1] * common_prefix_len if common_prefix_len > 0 else []
