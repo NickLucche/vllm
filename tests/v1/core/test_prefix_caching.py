@@ -4,6 +4,7 @@
 
 import copy
 import gc
+import random
 import weakref
 from collections.abc import Callable
 from dataclasses import replace
@@ -7817,7 +7818,7 @@ def test_evict_old_checkpoint_reclaims_only_its_exclusive_blocks(offloaded):
     allocated = pool.get_new_blocks(count)
     assert all(pool.get_cached_block(h, [1]) is None for h in hashes[:2])
     assert pool.get_cached_block(hashes[4], [0, 1, 2]) == leaf
-    candidate = next(pool.checkpoint_cache.iter_eviction_candidates())
+    (candidate,) = pool.checkpoint_cache.eviction_candidates(1)
     allocated.extend(pool.get_new_blocks(1))
     assert allocated[-1] is candidate
     assert len({b.block_id for b in allocated}) == count + 1
@@ -8219,6 +8220,103 @@ def test_evict_preserves_live_branch_children_under_pressure():
 
     pool.free_blocks(allocated)
     pool.free_blocks(held_blocks)
+
+
+@pytest.mark.parametrize(
+    ("groups", "retention_interval"),
+    [
+        (["full"], 0),
+        (["full", "full"], 0),
+        (["full", "sliding_window"], 0),
+        (["full", "sliding_window"], 32),
+        (["full", "mamba"], 0),
+    ],
+)
+def test_eviction_candidates_match_evict(groups, retention_interval):
+    """Under a random workload, the preview is what eviction frees next."""
+    rng = random.Random(0)
+    manager = _make_hybrid_manager(groups, retention_interval=retention_interval)
+    pool = manager.block_pool
+    cache = pool.checkpoint_cache
+    prompts = [[rng.randrange(1, 4)] * 32 for _ in range(6)]
+    running: list[Request] = []
+    offloading: list[KVCacheBlock] = []
+    for i in range(300):
+        op = rng.random()
+        if op < 0.35 and len(running) < 4:
+            prompt = rng.choice(prompts)
+            tokens = prompt[: rng.randrange(16, len(prompt) + 1)]
+            tokens += [rng.randrange(10**6)] * rng.randrange(1, 40)
+            request = make_request(str(i), tokens, 16, sha256)
+            blocks, hit, _ = manager.get_computed_blocks(request)
+            manager.new_step_starts()
+            if manager.allocate_slots(request, len(tokens) - hit, hit, blocks):
+                request.num_computed_tokens = len(tokens)
+                request.status = RequestStatus.RUNNING
+                manager.coordinator.cache_checkpoints(request)
+                running.append(request)
+        elif op < 0.7 and running:
+            request = rng.choice(running)
+            for _ in range(rng.randrange(1, 20)):
+                request.append_output_token_ids(rng.randrange(10**6))
+                manager.new_step_starts()
+                if manager.allocate_slots(request, 1) is None:
+                    break
+                request.num_computed_tokens += 1
+                manager.coordinator.cache_checkpoints(request)
+        elif running:
+            request = running.pop(rng.randrange(len(running)))
+            request.status = rng.choice(
+                [RequestStatus.FINISHED_STOPPED, RequestStatus.PREEMPTED]
+            )
+            manager.free(request)
+            if request.status == RequestStatus.FINISHED_STOPPED:
+                prompts.append(list(request.all_token_ids))
+        # Offload lazily: hold the candidates, then queue them to go first.
+        if rng.random() < 0.2:
+            if offloading:
+                pool.free_blocks(offloading, evict_first=True)
+                offloading = []
+            else:
+                offloading = cache.eviction_candidates(rng.randrange(1, 20))
+                pool.touch(offloading)
+        if rng.random() < 0.3:
+            num_uncached = pool.get_num_uncached_free_blocks(pool.num_gpu_blocks)
+            held = pool.get_new_blocks(num_uncached)
+            candidates = cache.eviction_candidates(rng.randrange(1, 40))
+            evicted = pool.get_new_blocks(len(candidates))
+            assert evicted == candidates
+            pool.free_blocks(held + evicted)
+
+
+@pytest.mark.parametrize("groups", [["full", "full"], ["full", "mamba"]])
+def test_running_request_pins_its_checkpoint(groups):
+    """Retire a running request's checkpoint only after the others."""
+    manager = _make_hybrid_manager(groups, retention_interval=0)
+    pool = manager.block_pool
+    cache = pool.checkpoint_cache
+    prompt = make_request("prompt", [1] * 32, 16, sha256)
+    _run_finished_request(manager, prompt, [32])
+    key = prompt.block_hashes[1]
+
+    running = make_request("running", [1] * 32 + [2] * 8, 16, sha256)
+    blocks, hit, branch = manager.get_computed_blocks(running)
+    assert hit == 32
+    running.shared_prefix_boundary = branch
+    manager.new_step_starts()
+    assert manager.allocate_slots(running, 8, hit, blocks) is not None
+    assert key not in cache.eviction_order
+
+    # The newer checkpoint is retired first, though it was used last.
+    newer = make_request("newer", [3] * 32, 16, sha256)
+    _run_finished_request(manager, newer, [32])
+    _evict_one_prefix(pool)
+    assert newer.block_hashes[1] not in cache.nodes
+    assert key in cache.nodes
+
+    running.status = RequestStatus.FINISHED_STOPPED
+    manager.free(running)
+    assert next(reversed(cache.eviction_order)) == key
 
 
 @pytest.mark.parametrize(

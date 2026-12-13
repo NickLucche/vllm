@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
-from itertools import chain, islice
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -98,7 +98,7 @@ def get_offload_candidates(pool: "BlockPool", target: int) -> list["KVCacheBlock
     """Snapshot idle blocks near eviction, counting empty blocks toward the target."""
     target = min(target, pool.get_num_free_blocks())
     free = pool.get_num_uncached_free_blocks(target)
-    return list(islice(pool.checkpoint_cache.iter_eviction_candidates(), target - free))
+    return pool.checkpoint_cache.eviction_candidates(target - free)
 
 
 def clip_ssm_state_blocks(blocks: list[int], num_spec_blocks: int) -> list[int]:

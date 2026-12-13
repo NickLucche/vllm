@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 import weakref
-from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections import OrderedDict, deque
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from itertools import chain, pairwise
 from typing import Any
@@ -128,11 +129,22 @@ class CheckpointNode:
     children: set[BlockHash] = field(default_factory=set)
     is_branch: bool = False
     completed: bool = False
+    # Running requests using this checkpoint keep it out of eviction_order.
+    pins: int = 0
 
     def add_children(self, children: Iterable[BlockHash]) -> None:
         self.children.update(children)
         if len(self.children) > 1:
             self.is_branch = True
+
+
+# The blocks a retirement releases, those its non-earliest children also
+# reference, and the rows it hands each child.
+_Retirement = tuple[
+    list[KVCacheBlock],
+    list[KVCacheBlock],
+    list[tuple[BlockHash, list[list[KVCacheBlock]]]],
+]
 
 
 class CheckpointCache:
@@ -151,6 +163,12 @@ class CheckpointCache:
         self.max_tokens = 0
         # An individual block can be cached before a checkpoint covers it.
         self.eviction_order: OrderedDict[BlockHash | int, None] = OrderedDict()
+        # The checkpoint each running request last reached.
+        self.pinned: dict[str, tuple[BlockHash, CheckpointNode]] = {}
+        # Row lengths and children each branch's spans were indexed for, the
+        # position of its earliest child, and the row ranges retiring it
+        # releases and hands each child. Plain tuples, which the GC untracks.
+        self.spans: dict[BlockHash, tuple[tuple, int, tuple[int, ...]]] = {}
 
     def find_checkpoint(
         self, block_hashes: list[BlockHash], max_length: int, alignment: int
@@ -178,8 +196,7 @@ class CheckpointCache:
         if node.parent is not None:
             parent = self.nodes[node.parent]
             parent.add_children((prefix_hash,))
-            # With full attention alone, only a leaf can free blocks.
-            if self.full_attention_only or len(parent.children) > 1:
+            if not self._queues(parent, parent.children):
                 self.eviction_order.pop(node.parent, None)
 
     def touch(self, prefix_hash: BlockHash) -> None:
@@ -198,6 +215,31 @@ class CheckpointCache:
         if prefix_hash in self.eviction_order:
             self.eviction_order.move_to_end(prefix_hash)
 
+    def pin(self, request_id: str, prefix_hash: BlockHash) -> None:
+        """Keep a running request's latest checkpoint out of eviction_order."""
+        node = self.nodes.get(prefix_hash)
+        if node is None or self.pinned.get(request_id, (None, None))[1] is node:
+            return
+        self.unpin(request_id)
+        self.pinned[request_id] = prefix_hash, node
+        node.pins += 1
+        self.eviction_order.pop(prefix_hash, None)
+
+    def unpin(self, request_id: str) -> None:
+        key, node = self.pinned.pop(request_id, (None, None))
+        if node is None:
+            return
+        node.pins -= 1
+        if self.nodes.get(key) is node and self._queues(node, node.children):
+            self.eviction_order[key] = None
+
+    def _queues(self, node: CheckpointNode, children: Collection[BlockHash]) -> bool:
+        """Whether retiring the node can free blocks while no request pins it."""
+        # With full attention alone, only a leaf can free blocks.
+        return not node.pins and (
+            not children or (not self.full_attention_only and len(children) == 1)
+        )
+
     def finish(self, prefix_hash: BlockHash, branch_hash: BlockHash | None) -> None:
         if branch_hash is not None and branch_hash in self.nodes:
             branch = self.nodes[branch_hash]
@@ -206,7 +248,7 @@ class CheckpointCache:
             self.touch(prefix_hash)
             return
         node = self.nodes[prefix_hash]
-        if not node.children:
+        if not node.children and prefix_hash in self.eviction_order:
             self.eviction_order.move_to_end(prefix_hash)
         if node.completed:
             return
@@ -225,10 +267,15 @@ class CheckpointCache:
             key = parent.parent
         if turns >= 2:
             for key in superseded:
-                self.eviction_order.move_to_end(key, last=False)
+                if key in self.eviction_order:
+                    self.eviction_order.move_to_end(key, last=False)
 
     def _inherited_block_range(
-        self, node: CheckpointNode, gid: int, first_block: int
+        self,
+        node: CheckpointNode,
+        gid: int,
+        first_block: int,
+        row: list[KVCacheBlock] | None = None,
     ) -> tuple[int, int]:
         """Return the row indices [start, end) a descendant can reuse."""
         size = self.block_sizes[gid]
@@ -236,7 +283,8 @@ class CheckpointCache:
         if first_block >= num_full_blocks:
             return 0, 0
         # The row stores only a suffix, including any partial tail.
-        row_start = cdiv(node.num_tokens, size) - len(node.blocks[gid])
+        row = node.blocks[gid] if row is None else row
+        row_start = cdiv(node.num_tokens, size) - len(row)
         return max(0, first_block - row_start), num_full_blocks - row_start
 
     def find_longest_cache_hit(
@@ -277,55 +325,172 @@ class CheckpointCache:
             for block in blocks:
                 self.eviction_order[block.block_id] = None
 
-    def _iter_released_blocks(self, node: CheckpointNode) -> Iterator[KVCacheBlock]:
-        """Yield references that no child inherits from this checkpoint."""
-        if not node.children:
-            yield from chain.from_iterable(node.blocks)
-            return
+    def eviction_candidates(self, limit: int) -> list[KVCacheBlock]:
+        """Preview, in order, up to limit blocks the next evict() frees first.
 
-        for gid in self.block_sizes:
-            blocks = node.blocks[gid]
-            first = min(self.nodes[k].first_block[gid] for k in node.children)
-            start, end = self._inherited_block_range(node, gid, first)
-            yield from blocks[:start]
-            yield from blocks[end:]
+        Covers the first pass of evict(), which follows eviction_order.
+        """
+        return self._plan(limit, True, limit)[:limit]
 
-    def iter_eviction_candidates(self) -> Iterator[KVCacheBlock]:
-        """Preview idle blocks without retiring checkpoints. Consume before mutation."""
-        seen: set[int] = set()
-        for key in self.eviction_order:
-            if isinstance(key, int):
-                yield self.blocks[key]
-                continue
+    def _plan(
+        self,
+        limit: int,
+        defer_live: bool,
+        max_skips: float = math.inf,
+        steps: list[tuple[BlockHash | int, _Retirement | None]] | None = None,
+    ) -> list[KVCacheBlock]:
+        """Plan draining eviction_order until limit blocks are freed.
 
-            for block in self._iter_released_blocks(self.nodes[key]):
-                if not block.ref_cnt and block.cache_ref_cnt == 1:
-                    seen.add(block.block_id)
-                    yield block
-
-        # Shared blocks may require retiring several checkpoints.
-        for node in reversed(self.nodes.values()):
-            for block in chain.from_iterable(node.blocks):
-                if block.ref_cnt or block.block_id in seen:
+        Returns the blocks the plan frees, and appends to steps each key it
+        drains with its retirement, or None for a queued block or a deferred
+        live leaf. Gives up after max_skips keys that free nothing. Simulates
+        retirements without changing the cache.
+        """
+        found: list[KVCacheBlock] = []
+        skips = max_skips
+        # The cache as the plan changed it: rows with inherited blocks first,
+        # parents, children, and references dropped per block id.
+        rows_of: dict[BlockHash, list[list[KVCacheBlock]]] = {}
+        parents: dict[BlockHash, BlockHash | None] = {}
+        kids: dict[BlockHash, tuple[BlockHash, ...]] = {}
+        drops: dict[int, int] = {}
+        # Keys the plan removed from or re-added to eviction_order.
+        removed: set[BlockHash] = set()
+        readded: set[BlockHash] = set()
+        front: list[BlockHash] = []
+        tail: deque[BlockHash] = deque()
+        keys = iter(self.eviction_order)
+        while len(found) < limit and skips > 0:
+            if front or (key := next(keys, None)) is None:
+                if not front and not tail:
+                    break
+                key = front.pop() if front else tail.popleft()
+                if key not in readded:
                     continue
-                seen.add(block.block_id)
-                yield block
+                readded.remove(key)
+            elif isinstance(key, int):
+                if steps is not None:
+                    steps.append((key, None))
+                found.append(self.blocks[key])
+                continue
+            elif key in removed:
+                continue
+            node = self.nodes[key]
+            rows = rows_of.pop(key, node.blocks)
+            children = kids.get(key, node.children)
+            if defer_live and not children and self._is_live(rows):
+                if steps is not None:
+                    steps.append((key, None))
+                skips -= 1
+                continue
+            retirement = self._retire(key, node, rows, children)
+            if steps is not None:
+                steps.append((key, retirement))
+            released, shared, handoff = retirement
+            parent = parents.get(key, node.parent)
+            for child, handed in handoff:
+                child_rows = rows_of.get(child, self.nodes[child].blocks)
+                rows_of[child] = [h + r for h, r in zip(handed, child_rows)]
+                parents[child] = parent
+            if parent is not None:
+                p = self.nodes[parent]
+                siblings = kids[parent] = (
+                    *(k for k in kids.get(parent, p.children) if k != key),
+                    *children,
+                )
+                if self._queues(p, siblings):
+                    if parent not in readded and (
+                        parent not in self.eviction_order or parent in removed
+                    ):
+                        readded.add(parent)
+                        if self.full_attention_only and not p.is_branch:
+                            front.append(parent)
+                        else:
+                            tail.append(parent)
+                elif len(siblings) > 1:
+                    if parent in readded:
+                        readded.remove(parent)
+                    else:
+                        removed.add(parent)
+            for block in shared:
+                drops[block.block_id] = drops.get(block.block_id, 0) - 1
+            before = len(found)
+            for block in released:
+                if drops or block.cache_ref_cnt != 1:
+                    count = drops[block.block_id] = drops.get(block.block_id, 0) + 1
+                    if count != block.cache_ref_cnt:
+                        continue
+                if not block.ref_cnt and block.block_hash is not None:
+                    found.append(block)
+            if len(found) == before:
+                skips -= 1
+        return found
 
-    def _is_live_leaf(self, node: CheckpointNode) -> bool:
-        return (
-            bool(self.live_groups)
-            and not node.children
-            and all(
-                node.blocks[i] and node.blocks[i][-1].ref_cnt for i in self.live_groups
-            )
+    def _is_live(self, rows: list[list[KVCacheBlock]]) -> bool:
+        """Whether running requests hold the last block of every live group."""
+        return bool(self.live_groups) and all(
+            rows[gid] and rows[gid][-1].ref_cnt for gid in self.live_groups
         )
 
-    def _has_idle_released_block(self, node: CheckpointNode) -> bool:
+    def _retire(
+        self,
+        key: BlockHash,
+        node: CheckpointNode,
+        rows: list[list[KVCacheBlock]],
+        children: Collection[BlockHash],
+    ) -> _Retirement:
+        """Plan retiring a checkpoint whose rows, inherited blocks first, are rows."""
+        if not children:
+            return list(chain.from_iterable(rows)), [], []
+        sig = (*map(len, rows), *children)
+        spans = self.spans.get(key)
+        if spans is None or spans[0] != sig:
+            spans = self.spans[key] = (sig, *self._index_spans(node, rows, children))
+        earliest, bounds = spans[1], iter(spans[2])
+        released: list[KVCacheBlock] = []
+        for gid, start, end in zip(self.block_sizes, bounds, bounds):
+            released += rows[gid][:start]
+            released += rows[gid][end:]
+        shared: list[KVCacheBlock] = []
+        handoff = []
+        for i, child_hash in enumerate(children):
+            handed: list[list[KVCacheBlock]] = [[] for _ in rows]
+            for gid, start, end in zip(self.block_sizes, bounds, bounds):
+                handed[gid] = rows[gid][start:end]
+                if i != earliest:
+                    shared += handed[gid]
+            handoff.append((child_hash, handed))
+        return released, shared, handoff
+
+    def _index_spans(
+        self,
+        node: CheckpointNode,
+        rows: list[list[KVCacheBlock]],
+        children: Collection[BlockHash],
+    ) -> tuple[int, tuple[int, ...]]:
+        """Find the earliest child and the row ranges, see self.spans."""
+        nodes = [self.nodes[k] for k in children]
+        # The earliest child inherits the widest window, so only the other
+        # children of a branch need extra references.
+        earliest = min(range(len(nodes)), key=lambda i: nodes[i].num_tokens)
+        bounds: list[int] = []
+        for gid in self.block_sizes:
+            first = min(n.first_block[gid] for n in nodes)
+            bounds += self._inherited_block_range(node, gid, first, rows[gid])
+        for n in nodes:
+            for gid in self.block_sizes:
+                bounds += self._inherited_block_range(
+                    node, gid, n.first_block[gid], rows[gid]
+                )
+        return earliest, tuple(bounds)
+
+    def _has_idle_released_block(self, key: BlockHash) -> bool:
+        node = self.nodes[key]
         return any(
             not block.ref_cnt
             and block.cache_ref_cnt == 1
             and block.block_hash is not None
-            for block in self._iter_released_blocks(node)
+            for block in self._retire(key, node, node.blocks, node.children)[0]
         )
 
     def evict(self, num_blocks: int) -> list[KVCacheBlock]:
@@ -334,41 +499,56 @@ class CheckpointCache:
         live: list[BlockHash] = []
 
         def drain(defer_live: bool) -> None:
-            while len(released) < num_blocks and self.eviction_order:
-                key, _ = self.eviction_order.popitem(last=False)
+            if len(released) >= num_blocks:
+                return
+            steps: list[tuple[BlockHash | int, _Retirement | None]] = []
+            self._plan(num_blocks - len(released), defer_live, steps=steps)
+            for key, retirement in steps:
+                if retirement is not None:
+                    released.extend(self._evict(key, retirement))
+                    continue
+                del self.eviction_order[key]
                 if isinstance(key, int):
                     released.append(self.blocks[key])
-                elif defer_live and self._is_live_leaf(self.nodes[key]):
-                    live.append(key)
                 else:
-                    released.extend(self._evict(key))
+                    live.append(key)
 
         drain(defer_live=bool(self.live_groups))
+        if len(released) >= num_blocks and not live:
+            return released
         # Only live leaves and their branch ancestors remain. Running requests
         # hold most of a live leaf, so reclaim its idle state first.
         for key in live:
-            if len(released) < num_blocks and self._has_idle_released_block(
-                self.nodes[key]
-            ):
+            if len(released) < num_blocks and self._has_idle_released_block(key):
                 released.extend(self._evict(key))
         drain(defer_live=True)
         # Then the nearest branches, which fewer continuations share, keeping
-        # the live leaves that inherit their history.
-        for key in live:
+        # the live leaves and running requests that inherit their history.
+        for key in chain(live, (key for key, _ in self.pinned.values())):
+            if len(released) >= num_blocks:
+                break
             parent = self.nodes[key].parent if key in self.nodes else None
             while parent is not None and len(released) < num_blocks:
                 node = self.nodes[parent]
-                if self._has_idle_released_block(node):
+                if not node.pins and self._has_idle_released_block(parent):
                     released.extend(self._evict(parent))
                 parent = node.parent
         for key in live:
             if key in self.nodes:
                 self.eviction_order[key] = None
         drain(defer_live=False)
+        # Last resort: checkpoints of running requests.
+        for key, node in self.pinned.values():
+            if len(released) >= num_blocks:
+                break
+            if self.nodes.get(key) is node:
+                released.extend(self._evict(key))
         return released
 
     def clear(self) -> None:
         self.nodes.clear()
+        self.pinned.clear()
+        self.spans.clear()
         self.max_tokens = 0
         self.eviction_order.clear()
 
@@ -396,41 +576,38 @@ class CheckpointCache:
         released = [block for key in reversed(missing) for block in self._evict(key)]
         self.release(released, evict_first=True)
 
-    def _evict(self, prefix_hash: BlockHash) -> list[KVCacheBlock]:
-        node = self.nodes.pop(prefix_hash)
+    def _evict(
+        self, prefix_hash: BlockHash, retirement: _Retirement | None = None
+    ) -> list[KVCacheBlock]:
+        """Retire a checkpoint as planned, by default from its current state."""
+        node = self.nodes[prefix_hash]
+        released_blocks, shared, handoff = retirement or self._retire(
+            prefix_hash, node, node.blocks, node.children
+        )
+        del self.nodes[prefix_hash]
         self.eviction_order.pop(prefix_hash, None)
+        self.spans.pop(prefix_hash, None)
         if node.parent is not None:
             parent = self.nodes[node.parent]
             parent.children.remove(prefix_hash)
             parent.add_children(node.children)
-            if not parent.children or (
-                not self.full_attention_only and len(parent.children) == 1
-            ):
+            if self._queues(parent, parent.children):
                 self.eviction_order[node.parent] = None
                 if self.full_attention_only and not parent.is_branch:
                     self.eviction_order.move_to_end(node.parent, last=False)
             elif len(parent.children) > 1:
                 self.eviction_order.pop(node.parent, None)
 
-        # The earliest child inherits the widest window, so only the other
-        # children of a branch need extra references.
-        if len(node.children) > 1:
-            earliest = min(node.children, key=lambda k: self.nodes[k].num_tokens)
-        for child_hash in node.children:
+        for child_hash, handed in handoff:
             child = self.nodes[child_hash]
             child.parent = node.parent
-            for gid in self.block_sizes:
-                start, end = self._inherited_block_range(
-                    node, gid, child.first_block[gid]
-                )
-                blocks = node.blocks[gid][start:end]
-                child.blocks[gid][:0] = blocks
-                if len(node.children) > 1 and child_hash != earliest:
-                    for block in blocks:
-                        block.cache_ref_cnt += 1
+            for row, blocks in zip(child.blocks, handed):
+                row[:0] = blocks
+        for block in shared:
+            block.cache_ref_cnt += 1
 
         released = []
-        for block in self._iter_released_blocks(node):
+        for block in released_blocks:
             block.cache_ref_cnt -= 1
             if (
                 not block.cache_ref_cnt

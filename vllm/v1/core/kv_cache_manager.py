@@ -695,7 +695,9 @@ class KVCacheManager:
         ):
             if num_new_computed_tokens:
                 end = num_local_computed_tokens // self.block_pool.hash_block_size
-                self.block_pool.checkpoint_cache.touch(request.block_hashes[end - 1])
+                key = request.block_hashes[end - 1]
+                self.block_pool.checkpoint_cache.touch(key)
+                self.block_pool.checkpoint_cache.pin(request.request_id, key)
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(

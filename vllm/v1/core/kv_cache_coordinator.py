@@ -443,10 +443,13 @@ class KVCacheCoordinator:
             len(request.block_hashes) * self.block_pool.hash_block_size,
         )
         if start <= end:
+            parent = self._cache_prefixes(request, start, end, parent)
             self._next_checkpoint[request.request_id] = (
                 round_down(end, step) + step,
-                self._cache_prefixes(request, start, end, parent),
+                parent,
             )
+            if parent is not None:
+                self.block_pool.checkpoint_cache.pin(request.request_id, parent)
 
     def _cache_prefixes(
         self, request: Request, start: int, end: int, parent: BlockHash | None
@@ -530,6 +533,7 @@ class KVCacheCoordinator:
     def _cache_prefix_on_free(self, request: Request) -> None:
         _, parent = self._next_checkpoint.pop(request.request_id, (0, None))
         cache = self.block_pool.checkpoint_cache
+        cache.unpin(request.request_id)
         if not self.block_pool.enable_caching or not (self.state_groups or cache.nodes):
             return
         hash_size = self.block_pool.hash_block_size
