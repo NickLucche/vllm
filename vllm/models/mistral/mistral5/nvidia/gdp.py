@@ -9,6 +9,7 @@ KDA is in `mistral_kda_linear_attn`."""
 
 import functools
 import inspect
+from dataclasses import replace
 
 import torch
 import torch.nn.functional as F
@@ -33,7 +34,6 @@ from vllm.model_executor.layers.linear import (
     RowParallelLinear,
 )
 from vllm.model_executor.layers.mamba.abstract import (
-    MambaBase,
     get_mamba_prefill_checkpoint_alignment,
 )
 from vllm.model_executor.layers.mamba.checkpoint import (
@@ -83,7 +83,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, MambaSpec
 
 logger = init_logger(__name__)
 
@@ -904,15 +904,15 @@ class MistralGDPAttention(GatedDeltaNetAttention):
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         return self.state_dtype(self.model_config.dtype, self.cache_config)
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> MambaSpec:
-        return create_conv_temporal_state_spec(
-            MambaBase.get_kv_cache_spec(self, vllm_config),
-            {
-                "q": self.q_dim // self.tp_size,
-                "k": self.k_dim // self.tp_size,
-                "v": self.v_dim // self.tp_size,
-            },
-        )
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        config = super().get_kv_cache_config(vllm_config)
+        assert config is not None and isinstance(config.spec, MambaSpec)
+        parts = {
+            "q": self.q_dim // self.tp_size,
+            "k": self.k_dim // self.tp_size,
+            "v": self.v_dim // self.tp_size,
+        }
+        return replace(config, spec=create_conv_temporal_state_spec(config.spec, parts))
 
     def _cake_supports_windows(self, num_tokens: int) -> bool:
         """Whether `gated_delta_net_decode_fp32_state` runs this layer's windows of
