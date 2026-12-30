@@ -50,6 +50,7 @@ from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.linear.base import LinearAttention
 from vllm.model_executor.layers.mamba.mamba_mixer2 import MambaMixer2
 from vllm.model_executor.layers.mamba.short_conv import ShortConv
+from vllm.models.mistral.mistral5.nvidia.gdp import MistralGDPAttention
 from vllm.platforms import current_platform
 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.hashing import sha256
@@ -1187,6 +1188,7 @@ gdn_spec = _mamba_layer_spec(GatedDeltaNetAttention)
 MAMBA_LAYERS: dict[str, tuple[list[tuple[int, bool]], tuple[int, ...] | None]] = {
     "mamba2-1-group": ([(8, False), (4, True), (4, True)], (4, 2, 4)),
     "mamba2-4-groups": ([(8, False), (16, False), (16, False)], (4, 2, 4)),
+    "mistral-gdp": ([(8, False), (24, False), (48, False)], (8, 2, 2)),
     "linear-attention": ([], (4, 2, 2)),
     "short-conv": ([(8, False)], None),
 }
@@ -1218,6 +1220,21 @@ def mamba_layer_spec(name: str, tp_size: int, conv_layout: str) -> MambaSpec:
                 hidden_size=8, num_attention_heads=4, num_hidden_layers=1
             )
             layer = LinearAttention(hf_config, vllm_config, prefix)
+        elif name == "mistral-gdp":
+            hf_config = PreTrainedConfig(
+                hidden_size=8,
+                hidden_act="silu",
+                rms_norm_eps=1e-5,
+                linear_num_key_heads=4,
+                linear_num_value_heads=8,
+                linear_key_head_dim=2,
+                linear_value_head_dim=2,
+                linear_conv_kernel_dim=_MAMBA_CONV_STATES + 1,
+                linear_num_householder=3,
+                linear_decay_lower_bound=None,
+            )
+            vllm_config.model_config.hf_text_config = hf_config
+            layer = MistralGDPAttention(vllm_config=vllm_config, prefix=prefix)
         elif name == "short-conv":
             hf_config = PreTrainedConfig(
                 conv_L_cache=_MAMBA_CONV_STATES + 1, conv_bias=False
@@ -1236,7 +1253,8 @@ def mamba_layer_spec(name: str, tp_size: int, conv_layout: str) -> MambaSpec:
                 head_dim=2,
                 **configs,
             )
-        return layer.get_kv_cache_spec(vllm_config)
+        spec: MambaSpec = layer.get_kv_cache_config(vllm_config).spec
+        return spec
 
 
 def mamba_rank_pages(
